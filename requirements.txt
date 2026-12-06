@@ -3,3 +3,5 @@ langchain>=0.1.0,<0.2.0
 langchain-community>=0.0.20
 langchain-openai>=0.0.5
 duckduckgo-search>=5.3.1
+pypdf>=4.0.0
+
