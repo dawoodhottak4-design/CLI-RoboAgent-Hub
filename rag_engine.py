@@ -1,102 +1,73 @@
-import streamlit as st
-import os
-from agents import run_robotics_consultation
-from rag_engine import extract_text_from_upload, chunk_text, retrieve_relevant_chunks
+import io
+import math
+import re
+from collections import Counter
+from pypdf import PdfReader
 
-st.set_page_config(
-    page_title="CSL RoboAgent Hub | DHA Quetta",
-    page_icon="🤖",
-    layout="wide"
-)
 
-if "class_curricula" not in st.session_state:
-    st.session_state.class_curricula = {}
+def extract_text_from_upload(uploaded_file) -> str:
+    """Extract clean text from PDF, TXT, or Markdown curriculum files."""
+    name = (uploaded_file.name or "").lower()
+    raw_bytes = uploaded_file.getvalue()
+    if name.endswith(".pdf"):
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        return "\n\n".join(pages).strip()
+    return raw_bytes.decode("utf-8", errors="ignore").strip()
 
-st.title("🤖 CSL RoboAgent Hub - DHA Quetta")
-st.markdown("### Multi-Agent Educational & Robotics Assistant (Curriculum-Grounded RAG)")
 
-# Sidebar: Configuration & Class-Wise Curriculum Upload
-st.sidebar.header("⚙️ Configuration & Class Curriculum")
+def chunk_text(text: str, chunk_size: int = 800, overlap: int = 150) -> list[str]:
+    """Split curriculum text into overlapping chunks for accurate retrieval."""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if not cleaned:
+        return []
+    chunks = []
+    start = 0
+    while start < len(cleaned):
+        end = start + chunk_size
+        chunks.append(cleaned[start:end])
+        start += chunk_size - overlap
+    return chunks
 
-groq_api_key = None
-if "GROQ_API_KEY" in st.secrets:
-    groq_api_key = st.secrets["GROQ_API_KEY"]
-else:
-    groq_api_key = st.sidebar.text_input("Enter Groq API Key", type="password")
 
-if groq_api_key:
-    os.environ["GROQ_API_KEY"] = groq_api_key
-else:
-    st.warning("⚠️ Please provide your Groq API Key in Streamlit Secrets or sidebar.")
+def _tokenize(text: str) -> list[str]:
+    return re.findall(r"[a-zA-Z0-9]{2,}", text.lower())
 
-age_group = st.sidebar.selectbox(
-    "Select Student Age Group / Class:",
-    [
-        "Age 3-5: Robotics Discovery (Tactile Learning & Logic)",
-        "Age 6-8: Junior Robotics (Block Coding & Motorized Models)",
-        "Age 9-10: Robotics Builder (Intermediate Block Coding & Multi-Sensors)",
-        "Age 11-13: AI Innovator (Python, Basic ML & Autonomous Navigation)",
-        "Age 14-16: Advanced Robotics & AI (C++, Computer Vision & Capstone Projects)"
-    ]
-)
 
-st.sidebar.divider()
-st.sidebar.subheader("📚 Class-Wise Curriculum Upload (RAG)")
-st.sidebar.caption(f"Upload official syllabus (PDF/TXT/MD) specifically for **{age_group.split(':')[0]}**:")
+def retrieve_relevant_chunks(chunks: list[str], query: str, top_k: int = 3) -> list[str]:
+    """Lightweight TF-IDF cosine similarity retriever (fast & zero-C++ dependencies)."""
+    if not chunks:
+        return []
+    query_tokens = _tokenize(query)
+    if not query_tokens:
+        return chunks[:top_k]
 
-uploaded_syllabus = st.sidebar.file_uploader(
-    "Upload Class Curriculum File",
-    type=["pdf", "txt", "md"],
-    key=f"uploader_{age_group}"
-)
+    doc_tokens = [_tokenize(c) for c in chunks]
+    num_docs = len(doc_tokens)
+    df = Counter()
+    for tokens in doc_tokens:
+        for t in set(tokens):
+            df[t] += 1
 
-if uploaded_syllabus is not None:
-    try:
-        raw_text = extract_text_from_upload(uploaded_syllabus)
-        chunks = chunk_text(raw_text)
-        if chunks:
-            st.session_state.class_curricula[age_group] = {
-                "filename": uploaded_syllabus.name,
-                "chunks": chunks
-            }
-            st.sidebar.success(f"✅ Indexed **{uploaded_syllabus.name}** ({len(chunks)} curriculum sections)")
-        else:
-            st.sidebar.error("Could not extract readable text from this file.")
-    except Exception as err:
-        st.sidebar.error(f"Error reading file: {err}")
+    def tfidf_vec(tokens: list[str]) -> dict[str, float]:
+        tf = Counter(tokens)
+        vec = {}
+        for term, count in tf.items():
+            idf = math.log((num_docs + 1) / (df[term] + 1)) + 1.0
+            vec[term] = (count / max(len(tokens), 1)) * idf
+        return vec
 
-active_syllabus = st.session_state.class_curricula.get(age_group)
-if active_syllabus:
-    st.info(f"📖 **Active Class Syllabus (RAG Grounded):** `{active_syllabus['filename']}` ({len(active_syllabus['chunks'])} indexed sections for **{age_group}**)")
-    if st.sidebar.button("🗑️ Clear Class Syllabus", key=f"clear_{age_group}"):
-        del st.session_state.class_curricula[age_group]
-        st.rerun()
-else:
-    st.caption("💡 Tip: Upload a class-specific PDF/TXT syllabus in the sidebar so AI agents build lessons strictly from your school's curriculum.")
+    q_vec = tfidf_vec(query_tokens)
+    q_norm = math.sqrt(sum(v * v for v in q_vec.values())) or 1.0
 
-user_query = st.text_area(
-    "What lesson plan, coding lab, or project would you like to prepare today?",
-    placeholder="e.g., Prepare a 45-minute lesson plan and hands-on lab based on Unit 2 of our class syllabus."
-)
+    scored = []
+    for idx, tokens in enumerate(doc_tokens):
+        d_vec = tfidf_vec(tokens)
+        d_norm = math.sqrt(sum(v * v for v in d_vec.values())) or 1.0
+        dot = sum(q_vec[t] * d_vec.get(t, 0.0) for t in q_vec)
+        score = dot / (q_norm * d_norm)
+        scored.append((score, idx))
 
-if st.button("🚀 Generate Curriculum-Aligned Lesson Plan", type="primary"):
-    if not groq_api_key:
-        st.error("Please configure your Groq API Key first!")
-    elif not user_query.strip():
-        st.error("Please enter a query or lesson topic!")
-    else:
-        with st.spinner("🤖 Retrieving class syllabus & generating lesson plan..."):
-            try:
-                relevant_chunks = None
-                if active_syllabus:
-                    relevant_chunks = retrieve_relevant_chunks(active_syllabus["chunks"], user_query, top_k=3)
-                result = run_robotics_consultation(age_group, user_query, curriculum_chunks=relevant_chunks)
-                st.success("🎉 Lesson Plan & Consultation Complete!")
-                if relevant_chunks:
-                    with st.expander("🔍 View Retrieved Curriculum Sections Used by AI Agent (RAG)"):
-                        for i, ch in enumerate(relevant_chunks, 1):
-                            st.markdown(f"**Section {i}:** {ch}")
-                st.markdown("### 📋 Expert Lesson Plan & Technical Guide:")
-                st.markdown(result)
-            except Exception as e:
-                st.error(f"An error occurred during execution: {e}")
+    scored.sort(key=lambda x: x[0], reverse=True)
+    best = [chunks[idx] for score, idx in scored[:top_k] if score > 0]
+    return best if best else chunks[:top_k]
