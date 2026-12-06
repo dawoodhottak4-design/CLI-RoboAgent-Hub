@@ -6,7 +6,7 @@ from langchain_community.tools import DuckDuckGoSearchRun
 def get_groq_llm():
     api_key = os.getenv("GROQ_API_KEY")
     return ChatOpenAI(
-        openai_api_base="https://groq.com",
+        openai_api_base="https://api.groq.com/openai/v1",
         openai_api_key=api_key,
         model_name="openai/gpt-oss-120b",
         temperature=0.7
